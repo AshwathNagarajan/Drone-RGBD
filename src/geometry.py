@@ -27,6 +27,9 @@ class CameraIntrinsics:
     reprojection_error: float | None = None
     distortion_coefficients: tuple[float, ...] = ()
     calibration_method: str = "approximate_fov"
+    pitch_degrees: float = 0.0
+    yaw_degrees: float = 0.0
+    roll_degrees: float = 0.0
 
     @classmethod
     def approximate(
@@ -88,7 +91,50 @@ class CameraIntrinsics:
             calibration_method=str(
                 payload.get("calibration_method", "chessboard")
             ),
+            pitch_degrees=float(payload.get("pitch_degrees", 0.0)),
+            yaw_degrees=float(payload.get("yaw_degrees", 0.0)),
+            roll_degrees=float(payload.get("roll_degrees", 0.0)),
         )
+
+    @property
+    def camera_matrix(self) -> np.ndarray:
+        """Return the 3x3 pinhole camera intrinsic matrix."""
+        return np.asarray(
+            [
+                [self.fx, 0.0, self.cx],
+                [0.0, self.fy, self.cy],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+    def with_pose(
+        self,
+        pitch_degrees: float = 0.0,
+        yaw_degrees: float = 0.0,
+        roll_degrees: float = 0.0,
+    ) -> "CameraIntrinsics":
+        """Attach camera orientation metadata used by the dashboard."""
+        return replace(
+            self,
+            pitch_degrees=pitch_degrees,
+            yaw_degrees=yaw_degrees,
+            roll_degrees=roll_degrees,
+        )
+
+    @property
+    def rotation_matrix(self) -> np.ndarray:
+        """Return camera-to-world rotation from yaw, pitch, and roll."""
+        yaw = math.radians(self.yaw_degrees)
+        pitch = math.radians(self.pitch_degrees)
+        roll = math.radians(self.roll_degrees)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cr, sr = math.cos(roll), math.sin(roll)
+        rz = np.asarray([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        rx = np.asarray([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]])
+        ry = np.asarray([[cr, 0.0, sr], [0.0, 1.0, 0.0], [-sr, 0.0, cr]])
+        return rz @ rx @ ry
 
     def save(self, path: Path) -> Path:
         resolved = path.expanduser().resolve()
@@ -114,19 +160,11 @@ class CameraIntrinsics:
         """Remove calibrated radial/tangential lens distortion."""
         if not self.calibrated or not self.distortion_coefficients:
             return rgb_frame
-        camera_matrix = np.asarray(
-            [
-                [self.fx, 0.0, self.cx],
-                [0.0, self.fy, self.cy],
-                [0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
-        )
         distortion = np.asarray(
             self.distortion_coefficients,
             dtype=np.float64,
         )
-        return cv2.undistort(rgb_frame, camera_matrix, distortion)
+        return cv2.undistort(rgb_frame, self.camera_matrix, distortion)
 
 
 class ObjectLocalizer:

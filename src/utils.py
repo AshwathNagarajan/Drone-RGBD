@@ -28,6 +28,8 @@ class Detection:
     center: Point
     track_id: int | None = None
     mask: np.ndarray | None = None
+    face_width_px: float | None = None
+    shoulder_width_px: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +48,11 @@ class FusedDetection:
     depth_confidence: float = 0.0
     depth_uncertainty_meters: float = 0.0
     valid_depth_fraction: float = 0.0
+    raw_depth_meters: float = 0.0
+    geometric_depth_meters: float | None = None
+    distance_method: str = "metric_depth"
+    face_width_px: float | None = None
+    shoulder_width_px: float | None = None
     position_xyz: tuple[float, float, float] | None = None
     relative_velocity_mps: float = 0.0
     time_to_collision_seconds: float | None = None

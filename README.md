@@ -4,8 +4,7 @@ Phase 1 is a demonstration-ready perception system that treats a laptop webcam
 as a simulated UAV camera. It detects common objects with a pretrained
 Ultralytics YOLO model, predicts monocular depth with the official pretrained
 Depth Anything V2 Small indoor metric model, fuses detections with per-object
-depth in metres, and
-displays RGB and depth panels in real time.
+depth in metres, and displays a clean RGB measurement dashboard in real time.
 
 No model training is performed.
 
@@ -18,7 +17,7 @@ tested perception interface for a future PX4/ROS 2 controller.
 The complete current-hardware build additionally includes click-to-select
 targets, relative velocity and time-to-collision, graspability scoring, a
 segmentation-interior grasp point, mask orientation, optional support-plane
-geometry, a local occupancy inset, image-quality monitoring, optional
+geometry, image-quality monitoring, optional
 flip-consistency depth uncertainty, a mission state machine, synchronized
 session recording/replay, and OpenVINO/ONNX detector export.
 
@@ -27,25 +26,24 @@ median of the entire bounding box. This prevents the wall or floor visible
 through sparse objects such as ladders, chairs, and plants from dominating the
 reported distance.
 
-> **Accuracy limitation:** Displayed values are estimated metres from the
-> pretrained indoor Hypersim metric model. A monocular webcam is not a physical
-> depth sensor, so values can be biased on real rooms and cameras. Use
-> `--metric-scale` and `--metric-offset` after measuring reference distances,
-> or use a calibrated RGB-D/stereo sensor where safety-critical accuracy is
-> required.
+> **Accuracy limitation:** Displayed values are estimated metres from a
+> monocular webcam. The current build does not use manual distance calibration.
+> It fuses Depth Anything V2 metric depth with camera intrinsics and object
+> geometry priors. This is stronger than raw monocular depth at close range,
+> but it is still not a certified physical range sensor.
 
 ## Architecture
 
 ```text
 WebcamVideoSource (RGB)
           |
-          +----------> Pretrained YOLO11n-Seg + ByteTrack
+          +----------> Pretrained YOLO11s-Seg / YOLO11n-Seg + ByteTrack
           |                         |
-          +----------> Depth Anything V2 Small
+          +----------> Depth Anything V2 Small indoor metric depth
                                     |
-                          RGBDepthFusion
+                    Metric depth + pinhole geometry fusion
                                     |
-                     Split-screen visualization
+                     RGB dashboard + console distance logs
 ```
 
 The pipeline depends only on the `VideoSource` interface. Replacing
@@ -59,11 +57,12 @@ Laptop RGB camera
   -> intrinsic undistortion
   -> YOLO11 instance segmentation + ByteTrack IDs
   -> Depth Anything V2 indoor metric depth
-  -> object-mask RGB/depth fusion + confidence
+  -> object-mask RGB/depth fusion
+  -> boardless distance estimation using K matrix + object-size priors
   -> camera-coordinate X/Y/Z localization
   -> per-ID temporal stabilization
   -> obstacle corridor risk + avoidance advisory
-  -> live dashboard + optional CSV telemetry
+  -> live dashboard + console distance logs + optional CSV telemetry
 ```
 
 ## Project layout
@@ -136,48 +135,36 @@ Activate the Python 3.10 environment, then start the application:
 python main.py
 ```
 
-The first run downloads `yolo11n-seg.pt` into `models/`. Detection-only YOLO11n
-and YOLOv8 segmentation/detection weights are automatic fallbacks. Press **Q**
+The first run prefers `yolo11s-seg.pt` for stronger masks and falls back to
+`yolo11n-seg.pt`, detection-only YOLO11, or YOLOv8 weights if needed. Press **Q**
 or **Escape** in the display window to quit.
 
-## Calibrate metres for your webcam
+## Boardless metric distance estimation
 
-The indoor metric model provides a starting estimate, but a webcam is not a
-physical depth sensor. Calibrate before presenting numeric accuracy. Measure
-from the camera lens to the front surface of the reference target, keep the
-target still, and make it the largest detected object.
+Manual distance calibration has been removed from the live application. The
+runtime now estimates distance using three signals:
 
-First reference point, at 30 cm:
+- Depth Anything V2 indoor metric depth from the object mask or inner box
+- The camera intrinsic matrix `K = [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]`
+- Pinhole geometry with class-size priors, especially shoulder-width geometry
+  for close webcam person detection
 
-```powershell
-python main.py --reset-calibration --calibrate-distance 0.30 --calibration-class person
+At startup the app prints the camera matrix and rotation matrix. During the
+run it prints object distance diagnostics once per second:
+
+```text
+DISTANCE frame=42 id=1 class=person final=0.58 m raw=1.82 m geo=0.51 m conf=87% method=close_person_geometry_fusion
 ```
 
-The application collects 12 fresh predictions, uses their median, saves
-`calibration.json`, and immediately applies the correction. Quit after the
-dashboard changes from `CALIBRATING` to `CALIBRATED`.
-
-Add a second point at exactly 1 metre:
+For your 50-60 cm sitting test, use this command and watch the console:
 
 ```powershell
-python main.py --calibrate-distance 1.00 --calibration-class person
+python main.py --profile balanced --confidence 0.30
 ```
 
-Two points solve scale and offset. A third point at 2 metres produces a
-least-squares fit and a calibration RMSE:
-
-```powershell
-python main.py --calibrate-distance 2.00 --calibration-class person
-```
-
-Normal runs automatically load the saved profile:
-
-```powershell
-python main.py
-```
-
-Use the same webcam index, resolution, and physical camera position for
-calibration and demonstration. Pass `--reset-calibration` to start over.
+The live window no longer shows the intensity/depth-map panel or the 3D layer
+map. It shows the RGB frame, alignment grid, boxes, object labels, and a
+right-side distance readout.
 
 Useful options:
 
@@ -188,15 +175,13 @@ python main.py --confidence 0.45
 python main.py --depth-size 280 --yolo-size 416
 python main.py --depth-every 5 --detect-every 2
 python main.py --near-threshold 2 --medium-threshold 5
-python main.py --metric-scale 1.05 --metric-offset -0.10
 python main.py --help
 ```
 
-The application chooses a performance profile automatically. CPU mode uses
-320-pixel YOLO every two frames and 280-pixel metric depth every five frames;
-cached results keep the webcam display responsive between inference updates.
-CUDA mode uses 640-pixel YOLO and 392-pixel depth on every frame. Explicit CLI
-arguments override these defaults.
+The application chooses a performance profile automatically. The balanced
+profile favors distance stability with 640-pixel YOLO and 392-pixel metric
+depth. The fast profile uses lower resolution and cached updates for weak CPUs.
+Explicit CLI arguments override these defaults.
 
 For maximum CPU speed:
 
@@ -226,9 +211,9 @@ the application logs a warning and runs safely on CPU.
 - **Slow display:** Increase `--depth-every` and `--detect-every`, or use the
   maximum-speed command above. The metric depth model is normally the largest
   CPU cost.
-- **Distance consistently too large or small:** Complete the two- or
-  three-point calibration workflow above. The dashboard displays
-`UNCALIBRATED METRES` until a profile exists.
+- **Distance consistently too large or small:** Check that the detected box
+  tightly covers the visible object and that the camera is not tilted strongly.
+  For real safety-critical ranging, use stereo, RGB-D, or LiDAR.
 
 ## Tracking, target selection, and avoidance advisories
 
@@ -315,7 +300,7 @@ python main.py --profile fast --headless --max-frames 100
 The application prints measured end-to-end throughput when it exits. Normal
 `python main.py` behavior remains interactive and unlimited.
 
-## Support plane and occupancy
+## Support plane
 
 If camera height and downward pitch are measured, enable independent
 support-plane geometry:
@@ -325,8 +310,7 @@ python main.py --camera-height 1.05 --camera-pitch 8
 ```
 
 The target overlay shows geometric plane range, approximate object height, and
-agreement with neural depth. The occupancy inset is an estimated local X/Z
-projection, not a certified navigation map. Disable it with `--no-occupancy`.
+agreement with neural depth.
 
 Record evidence for later analysis:
 
@@ -335,7 +319,7 @@ python main.py --target-class bottle --telemetry runs\qualification_demo.csv
 ```
 
 The CSV contains frame time, persistent ID, class, detection confidence, depth
-confidence, calibrated distance, `X/Y/Z`, risk score, and advisory.
+confidence, boardless estimated distance, `X/Y/Z`, risk score, and advisory.
 
 Record a deterministic visual/depth session:
 
@@ -445,8 +429,7 @@ python -m unittest discover -s tests -v
 ```
 
 For held-out distance evaluation, copy `measurements_template.csv`, add
-`actual_m` and `predicted_m` measurements that were not used for calibration,
-then run:
+`actual_m` and `predicted_m` measurements, then run:
 
 ```powershell
 python evaluate_accuracy.py my_measurements.csv --output-dir evaluation
@@ -460,9 +443,8 @@ maximum error, and a publication-ready accuracy plot.
 Implement `VideoSource.open()`, `VideoSource.read()`, and
 `VideoSource.release()` in a new camera adapter. `read()` must return an
 `H x W x 3` `uint8` RGB NumPy array. Inject that source in `main.py`; every
-downstream module remains unchanged. Camera-specific metric corrections can be
-introduced through `--metric-scale` and `--metric-offset`, or by injecting a
-calibrated implementation of `DistanceCalibrator`.
+downstream module remains unchanged. A future real drone can replace boardless
+priors with stereo, RGB-D, LiDAR, or calibrated onboard camera geometry.
 
 ## Future phases (not implemented)
 

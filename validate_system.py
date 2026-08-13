@@ -16,10 +16,10 @@ import numpy as np
 import torch
 
 from src.avoidance import ObstacleRiskAnalyzer
-from src.calibration import CalibrationProfile
 from src.camera import WebcamVideoSource
 from src.depth_estimator import DepthEstimator
-from src.fusion import MetricDistanceCalibrator, RGBDepthFusion
+from src.distance_estimator import BoardlessDistanceEstimator
+from src.fusion import RGBDepthFusion
 from src.geometry import CameraIntrinsics, ObjectLocalizer
 from src.tracking import TemporalObjectFilter
 from src.utils import Detection, FusedDetection
@@ -132,7 +132,14 @@ def run(args: argparse.Namespace) -> tuple[ValidationReport, dict[str, Any]]:
             / "checkpoints"
             / "depth_anything_v2_metric_hypersim_vits.pth"
         )
-        segmentation = PROJECT_ROOT / "models" / "yolo11n-seg.pt"
+        segmentation_candidates = [
+            PROJECT_ROOT / "models" / "yolo11s-seg.pt",
+            PROJECT_ROOT / "models" / "yolo11n-seg.pt",
+        ]
+        segmentation = next(
+            (path for path in segmentation_candidates if path.is_file()),
+            segmentation_candidates[-1],
+        )
         for path in (metric, segmentation):
             if not path.is_file() or path.stat().st_size < 1_000_000:
                 raise FileNotFoundError(path)
@@ -196,14 +203,13 @@ def run(args: argparse.Namespace) -> tuple[ValidationReport, dict[str, Any]]:
             started = time.perf_counter()
             metric_depth, _ = depth_model.estimate(frame)
             depth_seconds = time.perf_counter() - started
-            profile = CalibrationProfile.load(
-                PROJECT_ROOT / "calibration.json"
+            intrinsics = CameraIntrinsics.load_or_approximate(
+                PROJECT_ROOT / "camera_intrinsics.json",
+                frame.shape[1],
+                frame.shape[0],
             )
             fused = RGBDepthFusion(
-                MetricDistanceCalibrator(
-                    scale=profile.scale,
-                    offset_meters=profile.offset_meters,
-                )
+                distance_estimator=BoardlessDistanceEstimator(intrinsics)
             ).fuse(detections, metric_depth)
             first_ids = {
                 item.track_id
@@ -230,6 +236,9 @@ def run(args: argparse.Namespace) -> tuple[ValidationReport, dict[str, Any]]:
                     item.mask is not None for item in detections
                 ),
                 "fused_objects": len(fused),
+                "distance_methods": sorted(
+                    {item.distance_method for item in fused}
+                ),
                 "detection_seconds": detection_seconds,
                 "depth_seconds": depth_seconds,
             }

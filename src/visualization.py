@@ -20,6 +20,7 @@ class RGBDVisualizer:
 
     WINDOW_NAME = "Dynamic Aerial Grasping - Perception and Safety"
     HEADER_HEIGHT = 34
+    SIDE_PANEL_WIDTH = 420
 
     def __init__(self) -> None:
         self._colors = {
@@ -54,16 +55,15 @@ class RGBDVisualizer:
         support_relations: Iterable[SupportPlaneRelation] | None = None,
         target_track_id: int | None = None,
     ) -> np.ndarray:
-        """Create an annotated RGB/depth split screen in OpenCV BGR format."""
+        """Create an annotated RGB dashboard in OpenCV BGR format."""
         rgb_panel = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
-        depth_u8 = np.clip(normalized_proximity * 255.0, 0, 255).astype(np.uint8)
-        depth_panel = cv2.applyColorMap(depth_u8, cv2.COLORMAP_TURBO)
 
         detections = list(fused_detections)
         risks = list(assessments or [])
         grasps = list(grasp_analyses or [])
         support = list(support_relations or [])
         self._last_rgb_width = rgb_panel.shape[1]
+        self._draw_alignment_grid(rgb_panel)
         # Forward flight corridor used by the risk analyzer.
         corridor_left = int(rgb_panel.shape[1] * 0.25)
         corridor_right = int(rgb_panel.shape[1] * 0.75)
@@ -104,20 +104,24 @@ class RGBDVisualizer:
                     3,
                 )
             cv2.circle(rgb_panel, item.center, 3, color, -1)
-            cv2.rectangle(depth_panel, (x1, y1), (x2, y2), color, 2)
             identifier = (
                 f"#{item.track_id} " if item.track_id is not None else ""
             )
             risk_label = f" | {risk.level}" if risk is not None else ""
             label = (
                 f"{identifier}{item.object_name} {item.confidence:.0%} | "
-                f"Z {item.estimated_depth:.2f} m | "
-                f"Dconf {item.depth_confidence:.0%}{risk_label}"
+                f"DIST {item.estimated_depth:.2f} m | "
+                f"conf {item.depth_confidence:.0%}{risk_label}"
             )
             self._draw_label(rgb_panel, label, (x1, max(20, y1 - 7)), color)
             if item.position_xyz is not None:
                 x, y, z = item.position_xyz
-                xyz_label = f"XYZ ({x:+.2f}, {y:+.2f}, {z:.2f}) m"
+                xyz_label = (
+                    f"raw {item.raw_depth_meters:.2f}m | "
+                    f"geo {item.geometric_depth_meters:.2f}m"
+                    if item.geometric_depth_meters is not None
+                    else f"raw {item.raw_depth_meters:.2f}m"
+                )
                 self._draw_label(
                     rgb_panel,
                     xyz_label,
@@ -133,9 +137,9 @@ class RGBDVisualizer:
                 f"Vz {item.relative_velocity_mps:+.2f} m/s | TTC {ttc_text}"
             )
             self._draw_label(
-                depth_panel,
+                rgb_panel,
                 motion_label,
-                (x1, max(75, y1 - 7)),
+                (x1, min(rgb_panel.shape[0] - 5, y2 + 18)),
                 color,
             )
             grasp = grasps[index] if index < len(grasps) else None
@@ -202,12 +206,6 @@ class RGBDVisualizer:
                 (10, 50),
                 (80, 230, 255),
             )
-        self._draw_label(
-            depth_panel,
-            "Estimated metric depth: red=near, blue=far",
-            (10, 25),
-            (255, 255, 255),
-        )
         if overall_advisory:
             advisory_level = overall_advisory.split(":", 1)[0]
             advisory_color = self._risk_colors.get(
@@ -215,9 +213,9 @@ class RGBDVisualizer:
                 (80, 230, 255),
             )
             self._draw_label(
-                depth_panel,
+                rgb_panel,
                 f"PERCEPTION ADVISORY: {overall_advisory}",
-                (10, 50),
+                (10, 125),
                 advisory_color,
             )
         if mission_decision is not None:
@@ -244,27 +242,18 @@ class RGBDVisualizer:
                 (10, 100),
                 quality_color,
             )
-        if occupancy_grid is not None:
-            inset_width = min(240, depth_panel.shape[1] // 2)
-            inset_height = int(
-                occupancy_grid.shape[0]
-                * inset_width
-                / occupancy_grid.shape[1]
-            )
-            inset = cv2.resize(
-                occupancy_grid,
-                (inset_width, inset_height),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            top = max(0, depth_panel.shape[0] - inset_height - 8)
-            left = depth_panel.shape[1] - inset_width - 8
-            depth_panel[top : top + inset_height, left : left + inset_width] = inset
-
         header_height = self.HEADER_HEIGHT
-        separator_width = 4
         height, width = rgb_panel.shape[:2]
+        side_panel = self._measurement_panel(
+            height,
+            detections,
+            risks,
+            overall_advisory,
+            status_text,
+            mission_decision,
+        )
         header = np.full(
-            (header_height, width * 2 + separator_width, 3),
+            (header_height, width + self.SIDE_PANEL_WIDTH, 3),
             28,
             dtype=np.uint8,
         )
@@ -280,17 +269,125 @@ class RGBDVisualizer:
         )
         cv2.putText(
             header,
-            "DEPTH MAP",
-            (width + separator_width + width // 2 - 60, 23),
+            "DISTANCE ESTIMATION",
+            (width + 92, 23),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             (240, 240, 240),
             1,
             cv2.LINE_AA,
         )
-        separator = np.full((height, separator_width, 3), 235, dtype=np.uint8)
-        body = cv2.hconcat([rgb_panel, separator, depth_panel])
+        body = cv2.hconcat([rgb_panel, side_panel])
         return cv2.vconcat([header, body])
+
+    def _measurement_panel(
+        self,
+        height: int,
+        detections: list[FusedDetection],
+        risks: list[ObstacleAssessment],
+        overall_advisory: str | None,
+        status_text: str | None,
+        mission_decision: MissionDecision | None,
+    ) -> np.ndarray:
+        panel = np.full((height, self.SIDE_PANEL_WIDTH, 3), 18, dtype=np.uint8)
+        y = 30
+        self._draw_plain(panel, "LIVE DISTANCE READOUT", (16, y), (255, 255, 255), 0.62, 2)
+        y += 28
+        if status_text:
+            self._draw_plain(panel, status_text[:54], (16, y), (80, 230, 255), 0.42, 1)
+            y += 24
+        if overall_advisory:
+            self._draw_plain(panel, overall_advisory[:54], (16, y), (0, 220, 255), 0.44, 1)
+            y += 30
+        if mission_decision is not None:
+            self._draw_plain(panel, f"Mission: {mission_decision.state.value}", (16, y), (255, 180, 80), 0.44, 1)
+            y += 30
+        if not detections:
+            self._draw_plain(panel, "No detected object distance yet", (16, y), (150, 150, 150), 0.48, 1)
+            return panel
+        for index, item in enumerate(detections[:8]):
+            risk = risks[index] if index < len(risks) else None
+            color = (
+                self._risk_colors.get(risk.level, (255, 255, 255))
+                if risk is not None
+                else self._colors.get(item.depth_label, (255, 255, 255))
+            )
+            identifier = f"#{item.track_id} " if item.track_id is not None else ""
+            self._draw_plain(
+                panel,
+                f"{identifier}{item.object_name}  {item.confidence:.0%}",
+                (16, y),
+                color,
+                0.50,
+                1,
+            )
+            y += 22
+            self._draw_plain(
+                panel,
+                f"DISTANCE: {item.estimated_depth:.2f} m  ({item.depth_label})",
+                (28, y),
+                (255, 255, 255),
+                0.56,
+                2,
+            )
+            y += 24
+            geo_text = (
+                f"{item.geometric_depth_meters:.2f} m"
+                if item.geometric_depth_meters is not None
+                else "n/a"
+            )
+            self._draw_plain(
+                panel,
+                (
+                    f"raw {item.raw_depth_meters:.2f} m | geo {geo_text} | "
+                    f"{item.distance_method}"
+                )[:58],
+                (28, y),
+                (170, 210, 255),
+                0.39,
+                1,
+            )
+            y += 30
+            if y > height - 24:
+                break
+        return panel
+
+    @staticmethod
+    def _draw_alignment_grid(image: np.ndarray) -> None:
+        height, width = image.shape[:2]
+        for fraction in (0.25, 0.5, 0.75):
+            x = int(width * fraction)
+            y = int(height * fraction)
+            cv2.line(image, (x, 0), (x, height), (70, 70, 70), 1)
+            cv2.line(image, (0, y), (width, y), (70, 70, 70), 1)
+        cv2.drawMarker(
+            image,
+            (width // 2, height // 2),
+            (255, 255, 255),
+            cv2.MARKER_CROSS,
+            18,
+            1,
+        )
+
+    @staticmethod
+    def _draw_plain(
+        image: np.ndarray,
+        text: str,
+        origin: tuple[int, int],
+        color: tuple[int, int, int],
+        scale: float,
+        thickness: int,
+    ) -> None:
+        cv2.putText(
+            image,
+            text,
+            origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            color,
+            thickness,
+            cv2.LINE_AA,
+        )
 
     @staticmethod
     def _draw_label(

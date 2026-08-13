@@ -8,14 +8,13 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
 
-from src.calibration import CalibrationProfile
 from src.avoidance import ObstacleRiskAnalyzer
 from src.camera import CameraError, WebcamVideoSource
 from src.depth_estimator import DepthEstimator
-from src.fusion import MetricDistanceCalibrator, RGBDepthFusion
+from src.distance_estimator import BoardlessDistanceEstimator
+from src.fusion import RGBDepthFusion
 from src.geometry import CameraIntrinsics, ObjectLocalizer
 from src.grasping import GraspabilityAnalyzer
 from src.image_quality import ImageQualityMonitor
@@ -54,25 +53,25 @@ def parse_arguments() -> argparse.Namespace:
         "--yolo-size",
         type=int,
         default=None,
-        help="YOLO input size. Auto: 320 on CPU, 640 on CUDA.",
+        help="YOLO input size. Auto: 640 for best demo accuracy.",
     )
     parser.add_argument(
         "--depth-size",
         type=int,
         default=None,
-        help="Depth input size. Auto: 280 on CPU, 392 on CUDA.",
+        help="Depth input size. Auto: 392 for best demo accuracy.",
     )
     parser.add_argument(
         "--detect-every",
         type=int,
         default=None,
-        help="Run YOLO every N frames. Auto: 2 on CPU, 1 on CUDA.",
+        help="Run YOLO every N frames. Auto: 1 for best distance stability.",
     )
     parser.add_argument(
         "--depth-every",
         type=int,
         default=None,
-        help="Run metric depth every N frames. Auto: 5 on CPU, 1 on CUDA.",
+        help="Run metric depth every N frames. Auto: 1 for best distance stability.",
     )
     parser.add_argument(
         "--near-threshold",
@@ -85,51 +84,6 @@ def parse_arguments() -> argparse.Namespace:
         type=float,
         default=5.0,
         help="Upper distance in metres for the Medium label.",
-    )
-    parser.add_argument(
-        "--metric-scale",
-        type=float,
-        default=None,
-        help="Override the saved camera-calibration scale.",
-    )
-    parser.add_argument(
-        "--metric-offset",
-        type=float,
-        default=None,
-        help="Override the saved camera-calibration offset in metres.",
-    )
-    parser.add_argument(
-        "--calibration-file",
-        type=Path,
-        default=PROJECT_ROOT / "calibration.json",
-        help="Persistent camera metric-calibration profile.",
-    )
-    parser.add_argument(
-        "--calibrate-distance",
-        type=float,
-        default=None,
-        metavar="METERS",
-        help=(
-            "Collect a reference object at this measured distance and save it "
-            "to the camera profile."
-        ),
-    )
-    parser.add_argument(
-        "--calibration-samples",
-        type=int,
-        default=12,
-        help="Fresh depth readings collected for each calibration point.",
-    )
-    parser.add_argument(
-        "--calibration-class",
-        type=str,
-        default=None,
-        help="Optional YOLO class to use during guided calibration.",
-    )
-    parser.add_argument(
-        "--reset-calibration",
-        action="store_true",
-        help="Delete the saved calibration profile before starting.",
     )
     parser.add_argument(
         "--intrinsics-file",
@@ -208,9 +162,21 @@ def parse_arguments() -> argparse.Namespace:
         help="Camera downward pitch in degrees for support-plane geometry.",
     )
     parser.add_argument(
+        "--camera-yaw",
+        type=float,
+        default=0.0,
+        help="Estimated camera yaw in degrees for pose metadata.",
+    )
+    parser.add_argument(
+        "--camera-roll",
+        type=float,
+        default=0.0,
+        help="Estimated camera roll in degrees for pose metadata.",
+    )
+    parser.add_argument(
         "--no-occupancy",
         action="store_true",
-        help="Disable the estimated local occupancy inset.",
+        help="Disable estimated local occupancy computation.",
     )
     parser.add_argument(
         "--record-session",
@@ -241,35 +207,8 @@ def parse_arguments() -> argparse.Namespace:
 
 def run(args: argparse.Namespace) -> None:
     """Initialize models once and execute the live perception loop."""
-    calibration_path = args.calibration_file.expanduser().resolve()
-    if args.reset_calibration:
-        calibration_path.unlink(missing_ok=True)
-        LOGGER.info("Reset calibration profile: %s", calibration_path)
-    if args.calibrate_distance is not None and args.calibrate_distance <= 0:
-        raise ValueError("--calibrate-distance must be positive")
-    if args.calibration_samples < 3:
-        raise ValueError("--calibration-samples must be at least 3")
     if args.max_frames is not None and args.max_frames < 1:
         raise ValueError("--max-frames must be positive")
-
-    calibration_profile = CalibrationProfile.load(calibration_path)
-    effective_scale = (
-        args.metric_scale
-        if args.metric_scale is not None
-        else calibration_profile.scale
-    )
-    effective_offset = (
-        args.metric_offset
-        if args.metric_offset is not None
-        else calibration_profile.offset_meters
-    )
-    if args.metric_scale is not None or args.metric_offset is not None:
-        calibration_status = (
-            f"MANUAL CAL: scale {effective_scale:.3f}, "
-            f"offset {effective_offset:+.2f} m"
-        )
-    else:
-        calibration_status = calibration_profile.status
 
     device = select_device()
     if args.cpu_threads is not None:
@@ -278,14 +217,14 @@ def run(args: argparse.Namespace) -> None:
         torch.set_num_threads(args.cpu_threads)
     using_cuda = device.type == "cuda"
     cpu_profiles = {
-        "fast": (320, 140, 3, 8),
-        "balanced": (320, 280, 2, 5),
-        "accurate": (640, 392, 1, 1),
+        "fast": (416, 280, 2, 4),
+        "balanced": (640, 392, 1, 1),
+        "accurate": (768, 518, 1, 1),
     }
     cuda_profiles = {
-        "fast": (416, 280, 1, 2),
+        "fast": (640, 392, 1, 1),
         "balanced": (640, 392, 1, 1),
-        "accurate": (640, 518, 1, 1),
+        "accurate": (960, 518, 1, 1),
     }
     profile_defaults = (
         cuda_profiles[args.profile] if using_cuda else cpu_profiles[args.profile]
@@ -321,12 +260,11 @@ def run(args: argparse.Namespace) -> None:
         depth_every,
     )
     detector_model = args.detector_model
-    optimized_detector = (
-        PROJECT_ROOT / "models" / "yolo11n-seg_openvino_model"
-    )
+    optimized_detector = PROJECT_ROOT / "models" / "yolo11n-seg_openvino_model"
     if (
         detector_model is None
         and not using_cuda
+        and args.profile == "fast"
         and yolo_size == 320
         and optimized_detector.is_dir()
     ):
@@ -353,26 +291,22 @@ def run(args: argparse.Namespace) -> None:
         device=device,
         input_size=depth_size,
     )
-    fusion = RGBDepthFusion(
-        MetricDistanceCalibrator(
-            near_threshold_meters=args.near_threshold,
-            medium_threshold_meters=args.medium_threshold,
-            scale=effective_scale,
-            offset_meters=effective_offset,
-        )
-    )
-    raw_fusion = RGBDepthFusion(
-        MetricDistanceCalibrator(
-            near_threshold_meters=args.near_threshold,
-            medium_threshold_meters=args.medium_threshold,
-        )
-    )
     intrinsics = CameraIntrinsics.load_or_approximate(
         args.intrinsics_file,
         args.width,
         args.height,
         args.horizontal_fov,
+    ).with_pose(
+        pitch_degrees=args.camera_pitch,
+        yaw_degrees=args.camera_yaw,
+        roll_degrees=args.camera_roll,
     )
+    distance_estimator = BoardlessDistanceEstimator(
+        intrinsics,
+        near_threshold_meters=args.near_threshold,
+        medium_threshold_meters=args.medium_threshold,
+    )
+    fusion = RGBDepthFusion(distance_estimator=distance_estimator)
     localizer = ObjectLocalizer(intrinsics)
     temporal_filter = TemporalObjectFilter()
     grasp_analyzer = GraspabilityAnalyzer(
@@ -398,7 +332,17 @@ def run(args: argparse.Namespace) -> None:
         if intrinsics.calibrated
         else "INTRINSICS APPROXIMATE"
     )
-    calibration_status = f"{calibration_status} | {intrinsics_status}"
+    calibration_status = f"BOARDLESS METRIC+GEOMETRY | {intrinsics_status}"
+    LOGGER.info("Camera intrinsic matrix K:\n%s", intrinsics.camera_matrix)
+    LOGGER.info(
+        "Distance focal length: saved fx %.1f px, effective fx %.1f px",
+        intrinsics.fx,
+        distance_estimator.effective_fx,
+    )
+    LOGGER.info("Camera rotation matrix R:\n%s", intrinsics.rotation_matrix)
+    LOGGER.info(
+        "Distance estimator: Depth Anything metric depth + pinhole geometry priors; no manual scale calibration."
+    )
     visualizer = RGBDVisualizer()
     fps_meter = FPSMeter()
     telemetry = TelemetryRecorder(args.telemetry) if args.telemetry else None
@@ -430,15 +374,7 @@ def run(args: argparse.Namespace) -> None:
             cached_display_proximity = None
             cached_uncertainty = None
             selected_target_id: int | None = None
-            calibration_readings: list[float] = []
-            calibration_target = args.calibrate_distance
-            if calibration_target is not None:
-                LOGGER.info(
-                    "Calibration: place one clearly detected reference object "
-                    "at %.2f m; collecting %d fresh depth readings.",
-                    calibration_target,
-                    args.calibration_samples,
-                )
+            last_distance_log = 0.0
             while True:
                 rgb_frame = intrinsics.undistort(source.read())
                 rgb_frame, quality_report = image_monitor.process(rgb_frame)
@@ -459,88 +395,6 @@ def run(args: argparse.Namespace) -> None:
                         ) = depth_estimator.estimate(rgb_frame)
                         cached_uncertainty = None
 
-                if calibration_target is not None and depth_was_updated:
-                    raw_candidates = raw_fusion.fuse(
-                        cached_detections,
-                        cached_metric_depth,
-                    )
-                    if args.calibration_class:
-                        requested_class = args.calibration_class.casefold()
-                        raw_candidates = [
-                            candidate
-                            for candidate in raw_candidates
-                            if candidate.object_name.casefold() == requested_class
-                        ]
-                    if raw_candidates:
-                        reference = max(
-                            raw_candidates,
-                            key=lambda item: (
-                                (item.bounding_box[2] - item.bounding_box[0])
-                                * (item.bounding_box[3] - item.bounding_box[1])
-                            ),
-                        )
-                        calibration_readings.append(reference.estimated_depth)
-                        count = len(calibration_readings)
-                        calibration_status = (
-                            f"CALIBRATING {count}/{args.calibration_samples}: "
-                            f"{reference.object_name} at {calibration_target:.2f} m"
-                        )
-                        LOGGER.info(
-                            "Calibration reading %d/%d: raw %.3f m",
-                            count,
-                            args.calibration_samples,
-                            reference.estimated_depth,
-                        )
-                        if count >= args.calibration_samples:
-                            predicted_meters = float(
-                                np.median(calibration_readings)
-                            )
-                            reading_mad = float(
-                                np.median(
-                                    np.abs(
-                                        np.asarray(calibration_readings)
-                                        - predicted_meters
-                                    )
-                                )
-                            )
-                            calibration_profile.add_sample(
-                                predicted_meters,
-                                calibration_target,
-                            )
-                            saved_path = calibration_profile.save(
-                                calibration_path
-                            )
-                            fusion = RGBDepthFusion(
-                                MetricDistanceCalibrator(
-                                    near_threshold_meters=args.near_threshold,
-                                    medium_threshold_meters=(
-                                        args.medium_threshold
-                                    ),
-                                    scale=calibration_profile.scale,
-                                    offset_meters=(
-                                        calibration_profile.offset_meters
-                                    ),
-                                )
-                            )
-                            calibration_status = (
-                                f"{calibration_profile.status} | "
-                                f"{intrinsics_status}"
-                            )
-                            LOGGER.info(
-                                "Calibration saved to %s | actual %.3f m, "
-                                "raw median %.3f m, reading MAD %.3f m",
-                                saved_path,
-                                calibration_target,
-                                predicted_meters,
-                                reading_mad,
-                            )
-                            calibration_target = None
-                    else:
-                        requested = args.calibration_class or "largest object"
-                        calibration_status = (
-                            f"CALIBRATION WAITING: show {requested}"
-                        )
-
                 # Both caches are populated on frame zero. Reusing them between
                 # neural-network updates keeps CPU display responsive.
                 fused = fusion.fuse(
@@ -555,6 +409,29 @@ def run(args: argparse.Namespace) -> None:
                     time.monotonic(),
                     measurement_updated=depth_was_updated,
                 )
+                now = time.monotonic()
+                if now - last_distance_log >= 1.0 and stabilized:
+                    last_distance_log = now
+                    for item in stabilized[:5]:
+                        LOGGER.info(
+                            "DISTANCE frame=%d id=%s class=%s final=%.2f m raw=%.2f m geo=%s face=%s shoulder=%s conf=%.0f%% method=%s",
+                            frame_index,
+                            item.track_id if item.track_id is not None else "-",
+                            item.object_name,
+                            item.estimated_depth,
+                            item.raw_depth_meters,
+                            f"{item.geometric_depth_meters:.2f} m"
+                            if item.geometric_depth_meters is not None
+                            else "n/a",
+                            f"{item.face_width_px:.0f}px"
+                            if item.face_width_px is not None
+                            else "n/a",
+                            f"{item.shoulder_width_px:.0f}px"
+                            if item.shoulder_width_px is not None
+                            else "n/a",
+                            item.depth_confidence * 100.0,
+                            item.distance_method,
+                        )
                 if selected_target_id is None and args.target_class:
                     automatic_target = next(
                         (

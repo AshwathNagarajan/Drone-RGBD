@@ -7,6 +7,7 @@ from typing import Iterable, List, Protocol
 
 import numpy as np
 
+from src.distance_estimator import BoardlessDistanceEstimator
 from src.utils import Detection, FusedDetection
 
 
@@ -62,6 +63,7 @@ class RGBDepthFusion:
     def __init__(
         self,
         calibrator: DistanceCalibrator | None = None,
+        distance_estimator: BoardlessDistanceEstimator | None = None,
         crop_inset: float = 0.08,
         minimum_valid_pixels: int = 4,
         minimum_layer_fraction: float = 0.08,
@@ -74,6 +76,7 @@ class RGBDepthFusion:
         if minimum_layer_separation_meters <= 0.0:
             raise ValueError("minimum_layer_separation_meters must be positive")
         self.calibrator = calibrator or MetricDistanceCalibrator()
+        self.distance_estimator = distance_estimator
         self.crop_inset = crop_inset
         self.minimum_valid_pixels = minimum_valid_pixels
         self.minimum_layer_fraction = minimum_layer_fraction
@@ -132,7 +135,6 @@ class RGBDepthFusion:
                 continue
 
             object_depth_meters = self._select_foreground_layer(valid)
-            distance = self.calibrator.convert(object_depth_meters)
             valid_fraction = float(
                 np.clip(valid.size / max(candidate_count, 1), 0.0, 1.0)
             )
@@ -161,12 +163,36 @@ class RGBDepthFusion:
                     / max(object_depth_meters, 0.1)
                 )
             )
+            if self.distance_estimator is None:
+                distance = self.calibrator.convert(object_depth_meters)
+                distance_label = self.calibrator.label(distance)
+                distance_confidence = depth_consistency
+                distance_uncertainty = uncertainty_meters
+                geometric_depth = None
+                distance_method = "metric_depth_only"
+            else:
+                distance_estimate = self.distance_estimator.estimate(
+                    detection.class_name,
+                    detection.bounding_box,
+                    object_depth_meters,
+                    depth_consistency,
+                    valid_fraction,
+                    uncertainty_meters,
+                    detection.face_width_px,
+                    detection.shoulder_width_px,
+                )
+                distance = distance_estimate.distance_m
+                distance_label = distance_estimate.label
+                distance_confidence = distance_estimate.confidence
+                distance_uncertainty = distance_estimate.uncertainty_m
+                geometric_depth = distance_estimate.geometric_m
+                distance_method = distance_estimate.method
             depth_confidence = float(
                 np.clip(
                     0.45 * detection.confidence
-                    + 0.30 * depth_consistency
-                    + 0.15 * min(1.0, valid_fraction / 0.8)
-                    + 0.10 * uncertainty_quality,
+                    + 0.35 * distance_confidence
+                    + 0.10 * uncertainty_quality
+                    + 0.10 * min(1.0, valid_fraction / 0.8),
                     0.0,
                     1.0,
                 )
@@ -178,13 +204,18 @@ class RGBDepthFusion:
                     bounding_box=detection.bounding_box,
                     center=detection.center,
                     estimated_depth=distance,
-                    depth_label=self.calibrator.label(distance),
-                    depth_unit=self.calibrator.unit,
+                    depth_label=distance_label,
+                    depth_unit="m",
                     track_id=detection.track_id,
                     mask=detection.mask,
                     depth_confidence=depth_confidence,
-                    depth_uncertainty_meters=uncertainty_meters,
+                    depth_uncertainty_meters=distance_uncertainty,
                     valid_depth_fraction=valid_fraction,
+                    raw_depth_meters=object_depth_meters,
+                    geometric_depth_meters=geometric_depth,
+                    distance_method=distance_method,
+                    face_width_px=detection.face_width_px,
+                    shoulder_width_px=detection.shoulder_width_px,
                 )
             )
         return fused
